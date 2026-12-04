@@ -5,3 +5,5 @@
 在 Windows 上运行 `.\Install-StockRecipeController.ps1` 即可打包并安装至 Factorio 的模组目录。使用 `-ModsDirectory` 可指定其他安装位置。
 
 [接线和配方选择说明](stock-recipe-controller/README.md)
+
+[蓝箱自动供料和退料](stock-recipe-controller/README.md#蓝箱自动供料和退料)
