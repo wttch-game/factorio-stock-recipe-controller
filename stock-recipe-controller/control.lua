@@ -1,0 +1,185 @@
+local planner = require("planner")
+local name = "stock-recipe-controller"
+local panel = "stock_recipe_controller_panel"
+local row_count = 8
+local green = defines.wire_connector_id.circuit_green
+local event = defines.events
+local recipe_cache = {}
+
+local function supported(recipe, categories)
+  if not recipe.enabled or recipe.hidden then return false end
+  for category in pairs(categories) do
+    if recipe.has_category(category) then
+      for _, ingredient in ipairs(recipe.ingredients) do
+        if ingredient.type ~= "item" then return false end
+      end
+      return true
+    end
+  end
+  return false
+end
+
+local function get_recipes(force)
+  if recipe_cache[force.index] then return recipe_cache[force.index] end
+  local categories = prototypes.entity["assembling-machine-3"].crafting_categories
+  local result = {}
+
+  for _, recipe in pairs(force.recipes) do
+    if supported(recipe, categories) then
+      for _, product in ipairs(recipe.products) do
+        if product.type == "item" and product.amount and product.amount > 0
+          and (product.probability or 1) == 1 then
+          local item = product.name
+          local main = recipe.prototype.main_product
+          local rank = recipe.name == item and 2 or (main and main.name == item and 1 or 0)
+          local previous = result[item]
+          if not previous or rank > previous.rank or (rank == previous.rank and recipe.name < previous.name) then
+            result[item] = {
+              name = recipe.name, yield = product.amount, ingredients = recipe.ingredients, rank = rank
+            }
+          end
+        end
+      end
+    end
+  end
+
+  recipe_cache[force.index] = result
+  return result
+end
+
+local function register(entity)
+  if not entity or not entity.valid or entity.name ~= name then return end
+  local id = entity.unit_number
+  local entry = storage.controllers[id]
+  if entry then return entry end
+  local rows = {}
+  for i = 1, row_count do rows[i] = {low = 0, high = 0} end
+  entry = {entity = entity, rows = rows}
+  storage.controllers[id] = entry
+  local behavior = entity.get_or_create_control_behavior()
+  behavior.output_networks = {red = true, green = false}
+  return entry
+end
+
+local function refresh(entry)
+  local entity = entry.entity
+  local behavior = entity.get_or_create_control_behavior()
+  local network = entity.get_circuit_network(green)
+  local recipe
+  if network then
+    local stock = {}
+    for _, signal in ipairs(network.signals or {}) do
+      local id = signal.signal
+      if id.type == "item" and (not id.quality or id.quality == "normal") then
+        stock[id.name] = math.max(0, signal.count)
+      end
+    end
+    recipe = planner.select(entry.rows, stock, get_recipes(entity.force))
+  end
+
+  if entry.output == recipe then return end
+  entry.output = recipe
+  local section = behavior.get_section(1) or behavior.add_section()
+  section.filters = recipe and {
+    {value = {type = "recipe", name = recipe, quality = "normal"}, min = 1}
+  } or {}
+end
+
+local function initialize()
+  storage.controllers = storage.controllers or {}
+  recipe_cache = {}
+  for _, force in pairs(game.forces) do
+    if force.technologies["circuit-network"].researched then force.recipes[name].enabled = true end
+  end
+end
+
+script.on_init(initialize)
+script.on_configuration_changed(initialize)
+script.on_event({event.on_research_finished, event.on_research_reversed, event.on_force_reset}, function()
+  recipe_cache = {}
+end)
+script.on_event({
+  event.on_built_entity, event.on_robot_built_entity, event.on_space_platform_built_entity,
+  event.script_raised_built, event.script_raised_revive
+}, function(e) register(e.entity) end)
+
+script.on_nth_tick(20, function()
+  for id, entry in pairs(storage.controllers) do
+    if entry.entity.valid then
+      refresh(entry)
+    else
+      storage.controllers[id] = nil
+    end
+  end
+end)
+
+script.on_event(event.on_gui_opened, function(e)
+  local entry = register(e.entity)
+  if not entry then return end
+  local player = game.get_player(e.player_index)
+  player.opened = nil
+  local old = player.gui.screen[panel]
+  if old then old.destroy() end
+
+  local frame = player.gui.screen.add{
+    type = "frame", name = panel, direction = "vertical", caption = {"entity-name." .. name},
+    tags = {controller = entry.entity.unit_number}
+  }
+  frame.auto_center = true
+  frame.add{type = "label", caption = {"stock-recipe-controller.wiring"}}
+  local grid = frame.add{type = "table", name = "settings", column_count = 4}
+  for _, key in ipairs({"priority", "item", "low", "high"}) do
+    grid.add{type = "label", caption = {"stock-recipe-controller." .. key}}
+  end
+  for index, row in ipairs(entry.rows) do
+    grid.add{type = "label", caption = tostring(index)}
+    grid.add{type = "choose-elem-button", elem_type = "item", item = row.item, tags = {row = index}}
+    for _, key in ipairs({"low", "high"}) do
+      local field = grid.add{
+        type = "textfield", text = tostring(row[key]), numeric = true,
+        allow_decimal = false, allow_negative = false, tags = {row = index, field = key}
+      }
+      field.style.width = 95
+    end
+  end
+  frame.add{type = "button", name = "close", caption = {"stock-recipe-controller.close"}}
+  player.opened = frame
+end)
+
+local function gui_row(element)
+  if not element.valid then return end
+  local grid = element.parent
+  if not grid or grid.name ~= "settings" then return end
+  local frame = grid.parent
+  if not frame or frame.name ~= panel then return end
+  local entry = storage.controllers[frame.tags.controller]
+  if entry and entry.entity.valid then return entry.rows[element.tags.row] end
+end
+
+script.on_event(event.on_gui_elem_changed, function(e)
+  local row = gui_row(e.element)
+  if row then
+    row.item = e.element.elem_value
+    row.active = false
+  end
+end)
+
+script.on_event(event.on_gui_text_changed, function(e)
+  local row = gui_row(e.element)
+  local quantity = tonumber(e.element.text)
+  if row and quantity then
+    row[e.element.tags.field] = math.min(2147483647, math.max(0, math.floor(quantity)))
+  end
+end)
+
+script.on_event(event.on_gui_click, function(e)
+  local element = e.element
+  if element.valid and element.name == "close" and element.parent and element.parent.name == panel then
+    element.parent.destroy()
+  end
+end)
+
+script.on_event(event.on_gui_closed, function(e)
+  local element = e.element
+  if element and element.valid and element.name == panel then element.destroy() end
+end)
