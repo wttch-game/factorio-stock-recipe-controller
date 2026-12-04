@@ -3,6 +3,7 @@ local name = "stock-recipe-controller"
 local panel = "stock_recipe_controller_panel"
 local row_count = 8
 local external_count = 8
+local max_quantity = 2147483647
 local green = defines.wire_connector_id.circuit_green
 local event = defines.events
 local recipe_cache = {}
@@ -115,6 +116,10 @@ script.on_nth_tick(20, function()
   end
 end)
 
+local function slider_max(quantity)
+  return math.min(max_quantity, math.max(1000, math.ceil(quantity / 1000) * 1000))
+end
+
 local function open_settings(player, entry)
   player.opened = nil
   local old = player.gui.screen[panel]
@@ -134,8 +139,15 @@ local function open_settings(player, entry)
     grid.add{type = "label", caption = tostring(index)}
     grid.add{type = "choose-elem-button", elem_type = "item", item = row.item, tags = {row = index}}
     for _, key in ipairs({"low", "high"}) do
-      local field = grid.add{
-        type = "textfield", text = tostring(row[key]), numeric = true,
+      local quantity = grid.add{type = "flow", name = "quantity_" .. index .. "_" .. key, direction = "horizontal"}
+      local slider = quantity.add{
+        type = "slider", name = "quantity_slider", minimum_value = 0,
+        maximum_value = slider_max(row[key]), value = row[key],
+        tags = {row = index, field = key}
+      }
+      slider.style.width = 110
+      local field = quantity.add{
+        type = "textfield", name = "quantity_text", text = tostring(row[key]), numeric = true,
         allow_decimal = false, allow_negative = false, tags = {row = index, field = key}
       }
       field.style.width = 95
@@ -169,9 +181,10 @@ local function gui_entry(frame)
   if entry and entry.entity.valid then return entry end
 end
 
-local function gui_row(element)
+local function gui_row(element, nested)
   if not element.valid then return end
   local grid = element.parent
+  if nested and grid then grid = grid.parent end
   if not grid or grid.name ~= "settings" then return end
   local entry = gui_entry(grid.parent)
   if entry then return entry.rows[element.tags.row] end
@@ -194,10 +207,28 @@ script.on_event(event.on_gui_elem_changed, function(e)
 end)
 
 script.on_event(event.on_gui_text_changed, function(e)
-  local row = gui_row(e.element)
-  local quantity = tonumber(e.element.text)
+  local element = e.element
+  if not element.valid or element.name ~= "quantity_text" then return end
+  local row = gui_row(element, true)
+  local quantity = tonumber(element.text)
   if row and quantity then
-    row[e.element.tags.field] = math.min(2147483647, math.max(0, math.floor(quantity)))
+    quantity = math.min(max_quantity, math.max(0, math.floor(quantity)))
+    row[element.tags.field] = quantity
+    local slider = element.parent.quantity_slider
+    slider.set_slider_minimum_maximum(0, slider_max(quantity))
+    slider.slider_value = quantity
+    if tonumber(element.text) ~= quantity then element.text = tostring(quantity) end
+  end
+end)
+
+script.on_event(event.on_gui_value_changed, function(e)
+  local element = e.element
+  if not element.valid or element.name ~= "quantity_slider" then return end
+  local row = gui_row(element, true)
+  if row then
+    local quantity = math.floor(element.slider_value + 0.5)
+    row[element.tags.field] = quantity
+    element.parent.quantity_text.text = tostring(quantity)
   end
 end)
 
