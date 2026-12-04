@@ -1,6 +1,8 @@
 -- 运行阶段入口：接 Factorio 事件、管理各台运算器的状态和面板、读绿线并写红线。
 -- 补货决策交给 planner.lua；这里负责把游戏对象转换成它需要的数据。
 local planner = require("planner")
+local batches = require("batches")
+local batch_gui = require("batch_gui")
 local name = "stock-recipe-controller"
 local panel = "stock_recipe_controller_panel"
 local row_count = 16
@@ -30,7 +32,7 @@ end
 local function get_recipes(force)
   if recipe_cache[force.index] then return recipe_cache[force.index] end
   local categories = prototypes.entity["assembling-machine-3"].crafting_categories
-  local result = {}
+  local result, by_recipe = {}, {}
 
   for _, recipe in pairs(force.recipes) do
     if supported(recipe, categories) then
@@ -42,19 +44,27 @@ local function get_recipes(force)
           -- 同一种物品优先用同名配方，其次用以它为主要产物的配方。
           -- 同级按配方名排序，避免遍历顺序改变选择结果。
           local rank = recipe.name == item and 2 or (main and main.name == item and 1 or 0)
+          local option = {name = recipe.name, item = item, yield = product.amount,
+            ingredients = recipe.ingredients, rank = rank}
           local previous = result[item]
           if not previous or rank > previous.rank or (rank == previous.rank and recipe.name < previous.name) then
-            result[item] = {
-              name = recipe.name, yield = product.amount, ingredients = recipe.ingredients, rank = rank
-            }
+            result[item] = option
+          end
+          local selected = by_recipe[recipe.name]
+          local score = main and main.name == item and 2 or (recipe.name == item and 1 or 0)
+          if not selected or score > selected.product_score
+            or (score == selected.product_score and item < selected.item) then
+            option.product_score = score
+            by_recipe[recipe.name] = option
           end
         end
       end
     end
   end
 
-  recipe_cache[force.index] = result
-  return result
+  local catalog = {by_item = result, by_recipe = by_recipe}
+  recipe_cache[force.index] = catalog
+  return catalog
 end
 
 -- 按实体编号保存阈值、外供槽位和当前输出。同一台机器重复打开面板时复用状态，
@@ -64,9 +74,7 @@ local function register(entity)
   local id = entity.unit_number
   local entry = storage.controllers[id]
   if entry then return entry end
-  local rows = {}
-  for i = 1, row_count do rows[i] = {low = 0, high = 0} end
-  entry = {entity = entity, rows = rows, external = {}}
+  entry = {entity = entity, batches = {batches.new()}}
   storage.controllers[id] = entry
   local behavior = entity.get_or_create_control_behavior()
   -- 配置输出的目标是红线；库存快照只从绿线读取。下面仍按信号类型过滤输入。
@@ -78,36 +86,39 @@ local function refresh(entry)
   local entity = entry.entity
   local behavior = entity.get_or_create_control_behavior()
   local network = entity.get_circuit_network(green)
-  local recipe
-  local has_stock = false
+  local recipe, stock, has_stock = nil, {}, false
   if network then
-    local stock = {}
     for _, signal in ipairs(network.signals or {}) do
       local id = signal.signal
-      -- 绿线上的普通物品信号可能省略 type，省略时按 item 处理。
-      -- 只把普通品质计入库存，避免高品质物品误触发补货停止。
+      -- 普通物品信号可能省略 type；高品质和配方信号不计入库存。
       if (not id.type or id.type == "item") and (not id.quality or id.quality == "normal") then
-        -- 将电路上的负数按 0 处理，避免把修正信号当成负库存。
         stock[id.name] = math.max(0, signal.count)
         if signal.count > 0 then has_stock = true end
       end
     end
-    if has_stock then
-      recipe = planner.select(entry.rows, stock, get_recipes(entity.force), entry.external)
-    end
   end
-  if not recipe then
-    local recipes = get_recipes(entity.force)
-    for _, row in ipairs(entry.rows) do
-      if row.item and row.low > 0 and row.high >= row.low and (not has_stock or row.active) and recipes[row.item] then
-        recipe = recipes[row.item].name
-        break
+  if entry.batches then
+    if not network then entry.progress = nil end
+    if network and #entry.batches > 0 then
+      local catalog = get_recipes(entity.force)
+      recipe = batches.select(entry, stock, catalog.by_item, catalog.by_recipe, planner.next_recipe)
+    end
+    -- 断线时清空输出，但不断开当前批次的锁存；接回后从该批继续。
+  else
+    -- 旧配置装不进八批或四入料槽时，保留旧面板和 1.2.5 的运行方式。
+    local recipes = get_recipes(entity.force).by_item
+    if has_stock then recipe = planner.select(entry.rows, stock, recipes, entry.external) end
+    if not recipe then
+      for _, row in ipairs(entry.rows) do
+        if row.item and row.low > 0 and row.high >= row.low and (not has_stock or row.active) and recipes[row.item] then
+          recipe = recipes[row.item].name
+          break
+        end
       end
     end
   end
 
-  -- 只有选中的配方发生变化才更新滤镜；缺料等不到可执行配方、达到上限或断开绿线时，
-  -- 如果上轮仍有输出，这轮会清空配方信号。
+  -- 红线最多输出一条配方信号，只有配方改变时才重写。
   if entry.output == recipe then return end
   entry.output = recipe
   local section = behavior.get_section(1) or behavior.add_section()
@@ -116,21 +127,21 @@ local function refresh(entry)
   } or {}
 end
 
--- 新存档初始化状态，旧存档仅补齐已有机器缺失的外供槽位。
+-- 可无损分组的旧配置自动升级；超出容量的机器保留原配置与面板。
 -- 如果阵营在安装 Mod 前就研究完了电路网络，这里补上运算器配方的解锁。
 local function initialize()
   storage.controllers = storage.controllers or {}
   for _, entry in pairs(storage.controllers) do
-    entry.external = entry.external or {}
-    for i = #entry.rows, row_count + 1, -1 do entry.rows[i] = nil end
-    for i in pairs(entry.external) do
-      if i > external_count then entry.external[i] = nil end
+    if not entry.batches then
+      entry.external = entry.external or {}
+      entry.rows = entry.rows or {}
+      entry.batches, entry.active_batch = batches.migrate(entry.rows, entry.external)
+      if entry.batches then
+        entry.rows, entry.external = nil, nil
+      else
+        for i = #entry.rows + 1, row_count do entry.rows[i] = {low = 0, high = 0} end
+      end
     end
-    for _, row in ipairs(entry.rows) do
-      row.high_signal = nil
-      row.signal_limit = nil
-    end
-    for i = #entry.rows + 1, row_count do entry.rows[i] = {low = 0, high = 0} end
   end
   for _, player in pairs(game.players) do
     local old = player.gui.screen[panel]
@@ -162,6 +173,13 @@ script.on_nth_tick(20, function()
       storage.controllers[id] = nil
     end
   end
+  for _, player in pairs(game.connected_players) do
+    local frame = player.gui.screen[panel]
+    if frame and frame.batch_progress then
+      local entry = storage.controllers[frame.tags.controller]
+      if entry and entry.batches then batch_gui.refresh(frame, entry) end
+    end
+  end
 end)
 
 
@@ -177,8 +195,21 @@ local function open_settings(player, entry)
   }
   frame.auto_center = true
   frame.add{type = "label", caption = {"stock-recipe-controller.wiring"}}
-  local scroll = frame.add{type = "scroll-pane"}
+  local scroll = frame.add{type = "scroll-pane", name = "batch_scroll"}
   scroll.style.maximal_height = math.max(120, math.min(540, player.display_resolution.height / player.display_scale - 250))
+  if entry.batches then
+    local catalog = get_recipes(entry.entity.force)
+    batch_gui.render(scroll, frame, entry, function(target)
+      if not target then return end
+      if target.recipe and prototypes.recipe[target.recipe] then return target.recipe end
+      local option = batches.resolve(target, catalog.by_item, catalog.by_recipe)
+      return option and option.name
+    end)
+    frame.add{type = "button", name = "close", caption = {"stock-recipe-controller.close"}}
+    player.opened = frame
+    return
+  end
+  frame.add{type = "label", caption = {"stock-recipe-controller.legacy-batches"}}
   local grid = scroll.add{type = "table", name = "settings", column_count = 5}
   for _, key in ipairs({"priority", "item", "low", "high", "order"}) do
     grid.add{type = "label", caption = {"stock-recipe-controller." .. key}}
@@ -233,9 +264,33 @@ local function gui_row(element, nested)
   if entry then return entry.rows[element.tags.row] end
 end
 
+local function batch_entry(element)
+  local node = element
+  while node and node.valid do
+    if node.name == panel then
+      local entry = gui_entry(node)
+      return entry and entry.batches and entry or nil
+    end
+    node = node.parent
+  end
+end
+
 script.on_event(event.on_gui_elem_changed, function(e)
   local element = e.element
   if not element.valid then return end
+  local tags = element.tags
+  if tags.batch then
+    local entry = batch_entry(element)
+    local batch = entry and entry.batches[tags.batch]
+    if batch then entry.supply = nil end
+    if batch and tags.target_slot then
+      local value = element.elem_value
+      batch.targets[tags.target_slot] = value and {recipe = type(value) == "string" and value or value.name} or nil
+    elseif batch and tags.input_slot then
+      batch.inputs[tags.input_slot] = element.elem_value
+    end
+    return
+  end
   local group = element.parent
   if group and group.name == "external_items" then
     local entry = gui_entry(group.parent)
@@ -252,11 +307,24 @@ end)
 
 script.on_event(event.on_gui_text_changed, function(e)
   local element = e.element
-  if not element.valid or element.name ~= "quantity_text" then return end
+  if not element.valid then return end
+  local tags = element.tags
+  if tags.batch and tags.threshold then
+    local entry = batch_entry(element)
+    local batch = entry and entry.batches[tags.batch]
+    local n = tonumber(element.text)
+    if batch and n then
+      local value = math.min(max_quantity, math.max(0, math.floor(n)))
+      batch[tags.threshold] = value
+      if value ~= n then element.text = tostring(value) end
+    end
+    return
+  end
+  if element.name ~= "quantity_text" then return end
   local row = gui_row(element, true)
   local quantity = tonumber(element.text)
   if row and quantity then
-    -- 手填值限制到合法整数区间，同时同步滑块。输入尚未形成数字时不覆盖已有配置。
+    -- 手填值限制到合法整数区间。输入尚未形成数字时不覆盖已有配置。
     quantity = math.min(max_quantity, math.max(0, math.floor(quantity)))
     row[element.tags.field] = quantity
     if tonumber(element.text) ~= quantity then element.text = tostring(quantity) end
@@ -270,6 +338,25 @@ script.on_event(event.on_gui_click, function(e)
   local group = element.parent
   if element.name == "close" and group.name == panel then
     group.destroy()
+    return
+  end
+  local tags = element.tags
+  if tags.batch_action then
+    local entry = batch_entry(element)
+    if not entry then return end
+    local list, index = entry.batches, tags.batch
+    if tags.batch_action == "add" and #list < batches.limit then
+      list[#list + 1] = batches.new()
+    elseif list[index] and tags.batch_action == "remove" then
+      if entry.active_batch == list[index] then entry.active_batch = nil end
+      table.remove(list, index)
+    elseif list[index] and (tags.batch_action == "up" or tags.batch_action == "down") then
+      local other = index + (tags.batch_action == "up" and -1 or 1)
+      if not list[other] then return end
+      list[index], list[other] = list[other], list[index]
+    else return end
+    entry.supply = nil
+    open_settings(game.get_player(e.player_index), entry)
     return
   end
   local grid = group.parent

@@ -80,7 +80,7 @@ script.on_init(function()
        local ctrl=ent(s,"stock-recipe-controller",x+3,y)
        wire(src,w.circuit_green,ctrl,w.circuit_green)
        wire(ctrl,w.circuit_red,sk,w.circuit_red)
-       register(ctrl).rows[1]={item="transport-belt",low=100,high=400}
+       register(ctrl).batches[1] = {low=100,high=400,targets={{recipe="transport-belt"}},inputs={}}
     end
     storage.cmp[#storage.cmp+1]={network=sk,source=src,section=section,nodes=nodes}
   end

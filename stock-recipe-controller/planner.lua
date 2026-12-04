@@ -4,8 +4,8 @@ local Planner = {}
 
 -- 沿着目标物品的缺料向下查找，找到第一个当前可执行的子配方就返回。
 -- visiting 只标记本次递归链上的物品，遇到循环依赖时停止当前分支。
-local function next_recipe(item, amount, stock, recipes, visiting, external)
-  local recipe = recipes[item]
+local function next_recipe(item, amount, stock, recipes, visiting, external, exact_recipe, route)
+  local recipe = exact_recipe or recipes[item]
   if not recipe or visiting[item] then return end
   visiting[item] = true
 
@@ -17,9 +17,12 @@ local function next_recipe(item, amount, stock, recipes, visiting, external)
     -- 是否能开工只看够不够做一次；要不要先补原料，则看补满目标后的总用量。
     if available < ingredient.amount then ready = false end
     local shortage = ingredient.amount * crafts - available
-    -- 外供物品缺了不递归生产；如果现有库存够做一次，当前配方仍可以开工。
-    if shortage > 0 and not external[ingredient.name] then
-      local dependency = next_recipe(ingredient.name, shortage, stock, recipes, visiting, external)
+    if shortage > 0 and not visiting[ingredient.name] then
+      -- 批次可接管明确配置在前批的原料；没有接管时沿用原有外供规则。
+      local dependency = route and route(ingredient.name, shortage, visiting)
+      if not dependency and not external[ingredient.name] then
+        dependency = next_recipe(ingredient.name, shortage, stock, recipes, visiting, external, nil, route)
+      end
       if dependency then
         visiting[item] = nil
         return dependency
@@ -33,6 +36,8 @@ end
 
 -- 先更新所有目标的补货状态，再按列表顺序选可执行配方。
 -- 外供名单只约束作为原料递归的情形；外供物品本身仍可被配置成独立目标。
+Planner.next_recipe = next_recipe
+
 function Planner.select(rows, stock, recipes, external_slots)
   local external = {}
   for _, item in pairs(external_slots or {}) do external[item] = true end
