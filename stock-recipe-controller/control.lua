@@ -2,6 +2,7 @@ local planner = require("planner")
 local name = "stock-recipe-controller"
 local panel = "stock_recipe_controller_panel"
 local row_count = 8
+local external_count = 8
 local green = defines.wire_connector_id.circuit_green
 local event = defines.events
 local recipe_cache = {}
@@ -54,7 +55,7 @@ local function register(entity)
   if entry then return entry end
   local rows = {}
   for i = 1, row_count do rows[i] = {low = 0, high = 0} end
-  entry = {entity = entity, rows = rows}
+  entry = {entity = entity, rows = rows, external = {}}
   storage.controllers[id] = entry
   local behavior = entity.get_or_create_control_behavior()
   behavior.output_networks = {red = true, green = false}
@@ -74,7 +75,7 @@ local function refresh(entry)
         stock[id.name] = math.max(0, signal.count)
       end
     end
-    recipe = planner.select(entry.rows, stock, get_recipes(entity.force))
+    recipe = planner.select(entry.rows, stock, get_recipes(entity.force), entry.external)
   end
 
   if entry.output == recipe then return end
@@ -87,6 +88,7 @@ end
 
 local function initialize()
   storage.controllers = storage.controllers or {}
+  for _, entry in pairs(storage.controllers) do entry.external = entry.external or {} end
   recipe_cache = {}
   for _, force in pairs(game.forces) do
     if force.technologies["circuit-network"].researched then force.recipes[name].enabled = true end
@@ -113,10 +115,7 @@ script.on_nth_tick(20, function()
   end
 end)
 
-script.on_event(event.on_gui_opened, function(e)
-  local entry = register(e.entity)
-  if not entry then return end
-  local player = game.get_player(e.player_index)
+local function open_settings(player, entry)
   player.opened = nil
   local old = player.gui.screen[panel]
   if old then old.destroy() end
@@ -127,8 +126,8 @@ script.on_event(event.on_gui_opened, function(e)
   }
   frame.auto_center = true
   frame.add{type = "label", caption = {"stock-recipe-controller.wiring"}}
-  local grid = frame.add{type = "table", name = "settings", column_count = 4}
-  for _, key in ipairs({"priority", "item", "low", "high"}) do
+  local grid = frame.add{type = "table", name = "settings", column_count = 5}
+  for _, key in ipairs({"priority", "item", "low", "high", "order"}) do
     grid.add{type = "label", caption = {"stock-recipe-controller." .. key}}
   end
   for index, row in ipairs(entry.rows) do
@@ -141,23 +140,53 @@ script.on_event(event.on_gui_opened, function(e)
       }
       field.style.width = 95
     end
+    local order = grid.add{type = "flow", name = "row_order_" .. index, direction = "horizontal"}
+    local up = order.add{type = "button", caption = "↑", tags = {row = index, move = -1}}
+    local down = order.add{type = "button", caption = "↓", tags = {row = index, move = 1}}
+    up.enabled = index > 1
+    down.enabled = index < #entry.rows
+  end
+  frame.add{type = "label", caption = {"stock-recipe-controller.external"}}
+  local external = frame.add{type = "flow", name = "external_items", direction = "horizontal"}
+  for index = 1, external_count do
+    external.add{
+      type = "choose-elem-button", elem_type = "item", item = entry.external[index],
+      tags = {external_slot = index}
+    }
   end
   frame.add{type = "button", name = "close", caption = {"stock-recipe-controller.close"}}
   player.opened = frame
+end
+
+script.on_event(event.on_gui_opened, function(e)
+  local entry = register(e.entity)
+  if entry then open_settings(game.get_player(e.player_index), entry) end
 end)
+
+local function gui_entry(frame)
+  if not frame or frame.name ~= panel then return end
+  local entry = storage.controllers[frame.tags.controller]
+  if entry and entry.entity.valid then return entry end
+end
 
 local function gui_row(element)
   if not element.valid then return end
   local grid = element.parent
   if not grid or grid.name ~= "settings" then return end
-  local frame = grid.parent
-  if not frame or frame.name ~= panel then return end
-  local entry = storage.controllers[frame.tags.controller]
-  if entry and entry.entity.valid then return entry.rows[element.tags.row] end
+  local entry = gui_entry(grid.parent)
+  if entry then return entry.rows[element.tags.row] end
 end
 
 script.on_event(event.on_gui_elem_changed, function(e)
-  local row = gui_row(e.element)
+  local element = e.element
+  if not element.valid then return end
+  local group = element.parent
+  if group and group.name == "external_items" then
+    local entry = gui_entry(group.parent)
+    if entry then entry.external[element.tags.external_slot] = element.elem_value end
+    return
+  end
+  local row = gui_row(element)
   if row then
     row.item = e.element.elem_value
     row.active = false
@@ -174,8 +203,22 @@ end)
 
 script.on_event(event.on_gui_click, function(e)
   local element = e.element
-  if element.valid and element.name == "close" and element.parent and element.parent.name == panel then
-    element.parent.destroy()
+  if not element.valid or not element.parent then return end
+  local group = element.parent
+  if element.name == "close" and group.name == panel then
+    group.destroy()
+    return
+  end
+  local grid = group.parent
+  if not grid or grid.name ~= "settings" or not element.tags.move then return end
+  local entry = gui_entry(grid.parent)
+  if entry then
+    local index = element.tags.row
+    local other = index + element.tags.move
+    if entry.rows[index] and entry.rows[other] then
+      entry.rows[index], entry.rows[other] = entry.rows[other], entry.rows[index]
+      open_settings(game.get_player(e.player_index), entry)
+    end
   end
 end)
 
