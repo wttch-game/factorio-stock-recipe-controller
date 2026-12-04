@@ -72,7 +72,9 @@ local function refresh(entry)
     local stock = {}
     for _, signal in ipairs(network.signals or {}) do
       local id = signal.signal
-      if id.type == "item" and (not id.quality or id.quality == "normal") then
+      -- 绿线上的普通物品信号可能省略 type，省略时按 item 处理。
+      -- 只把普通品质计入库存，避免高品质物品误触发补货停止。
+      if (not id.type or id.type == "item") and (not id.quality or id.quality == "normal") then
         stock[id.name] = math.max(0, signal.count)
       end
     end
