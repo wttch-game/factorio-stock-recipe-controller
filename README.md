@@ -7,3 +7,7 @@
 [接线和配方选择说明](stock-recipe-controller/README.md)
 
 [蓝箱自动供料和退料](stock-recipe-controller/README.md#蓝箱自动供料和退料)
+
+## 性能回归
+
+[原版锁存电路与 Mod 的对照脚本](tests/perf/README.md)可在本地 Factorio 2.1 上复跑，不使用现有存档。
