@@ -1,5 +1,5 @@
 -- 批次状态独立于界面：同一运算器一次只锁存一批。
-local M = {limit = 8, target_limit = 8, input_limit = 4}
+local M = {limit = 8, target_limit = 8, input_limit = 8}
 
 function M.new(low, high)
   return {low = low or 100, high = high or 200, targets = {}, inputs = {}}
@@ -60,68 +60,28 @@ local function first_below(batch, stock, by_item, by_recipe, threshold, keep_una
   end
 end
 
-local function earlier_source(entry, before, item, by_item, by_recipe)
-  for _, batch in ipairs(entry.batches) do
-    if batch == before then break end
-    if valid(batch) then
-      for i = 1, M.target_limit do
-        local recipe = M.resolve(batch.targets[i], by_item, by_recipe)
-        if recipe and recipe.item == item then return batch, recipe end
-      end
-    end
-  end
-end
-
-function M.select(entry, stock, by_item, by_recipe, follow)
+function M.select(entry, stock, by_item, by_recipe)
   local active = entry.active_batch
+  local slot = entry.active_slot or (entry.progress and entry.progress.slot)
   entry.progress = nil
-  local function output(recipe, amount, batch, slot)
+  local function output(recipe, batch, slot)
     if not recipe then return end
     entry.progress = {slot = slot, item = recipe.item, count = stock[recipe.item] or 0, goal = batch.high}
-    local function run(option, missing, owner, visiting, remember)
-      local external = {}
-      for _, item in pairs(owner.inputs) do external[item] = true end
-      local function route(item, shortage, chain)
-        local source, input_recipe = earlier_source(entry, owner, item, by_item, by_recipe)
-        if not source then return end
-        -- 因后批实际缺料而回补，可以高于前批的平时启动下限；
-        -- 供应量至少满足缺口，同时不低于前批配置的补货上限。
-        local have = stock[item] or 0
-        local goal = math.max(source.high, have + shortage)
-        if remember then entry.supply = {item = item, goal = goal} end
-        -- 只回补这一种必需原料；它再缺料时可以继续向更早批次追溯。
-        return run(input_recipe, goal - have, source, chain, false)
-      end
-      -- 没有可制造的子配方时，保留目标配方信号供蓝箱发起请求。
-      return follow(option.item, missing, stock, by_item, visiting, external, option, route) or option.name
-    end
-    local supply = entry.supply
-    if supply then
-      local source, supplying = earlier_source(entry, batch, supply.item, by_item, by_recipe)
-      local missing = supply.goal - (stock[supply.item] or 0)
-      if source and missing > 0 then
-        entry.progress.supply = {item = supply.item, count = stock[supply.item] or 0, goal = supply.goal}
-        return run(supplying, missing, source, {}, false)
-      end
-      entry.supply = nil
-    end
-    local result = run(recipe, amount, batch, {}, true)
-    if entry.supply then
-      local item = entry.supply.item
-      entry.progress.supply = {item = item, count = stock[item] or 0, goal = entry.supply.goal}
-    end
-    return result
+    return recipe.name
   end
   if active then
-    local recipe, amount, slot = first_below(active, stock, by_item, by_recipe, active.high, true)
-    if recipe ~= nil then return output(recipe, amount, active, slot) end
-    entry.active_batch, entry.supply = nil, nil
+    local recipe = slot and M.resolve(active.targets[slot], by_item, by_recipe)
+    if valid(active) and recipe and (stock[recipe.item] or 0) < active.high then
+      entry.active_slot = slot
+      return output(recipe, active, slot)
+    end
+    entry.active_batch, entry.supply, entry.active_slot = nil, nil, nil
   end
   for _, batch in ipairs(entry.batches) do
-    if first_below(batch, stock, by_item, by_recipe, batch.low, false) then
-      entry.active_batch = batch
-      local recipe, amount, slot = first_below(batch, stock, by_item, by_recipe, batch.high, true)
-      return output(recipe, amount, batch, slot)
+    local recipe, _, next_slot = first_below(batch, stock, by_item, by_recipe, batch.low, false)
+    if recipe then
+      entry.active_batch, entry.active_slot = batch, next_slot
+      return output(recipe, batch, next_slot)
     end
   end
 end
