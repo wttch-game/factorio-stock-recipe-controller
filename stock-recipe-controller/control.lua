@@ -86,6 +86,7 @@ local function refresh(entry)
   local entity = entry.entity
   local behavior = entity.get_or_create_control_behavior()
   local network = entity.get_circuit_network(green)
+  local goal, count, row_target
   local recipe, stock, has_stock = nil, {}, false
   if network then
     for _, signal in ipairs(network.signals or {}) do
@@ -103,28 +104,38 @@ local function refresh(entry)
       local catalog = get_recipes(entity.force)
       recipe = batches.select(entry, stock, catalog.by_item, catalog.by_recipe, planner.next_recipe)
     end
+    if recipe and entry.progress then
+      local current = entry.progress.supply or entry.progress
+      goal, count = current.goal, current.count
+    end
     -- 断线时清空输出，但不断开当前批次的锁存；接回后从该批继续。
   else
     -- 旧配置装不进八批或四入料槽时，保留旧面板和 1.2.5 的运行方式。
     local recipes = get_recipes(entity.force).by_item
-    if has_stock then recipe = planner.select(entry.rows, stock, recipes, entry.external) end
+    if has_stock then recipe, row_target = planner.select(entry.rows, stock, recipes, entry.external) end
     if not recipe then
       for _, row in ipairs(entry.rows) do
         if row.item and row.low > 0 and row.high >= row.low and (not has_stock or row.active) and recipes[row.item] then
-          recipe = recipes[row.item].name
+          recipe, row_target = recipes[row.item].name, row
           break
         end
       end
     end
   end
 
-  -- 红线最多输出一条配方信号，只有配方改变时才重写。
-  if entry.output == recipe then return end
-  entry.output = recipe
+  if row_target then goal, count = row_target.high, stock[row_target.item] or 0 end
+  if entry.output == recipe and entry.output_goal == goal and entry.output_count == count then return end
+  local filters = {}
+  if recipe then
+    filters[1] = {value = {type = "recipe", name = recipe, quality = "normal"}, min = 1}
+    if goal then
+      filters[2] = {value = {type = "virtual", name = "signal-T", quality = "normal"}, min = math.min(goal, max_quantity)}
+      filters[3] = {value = {type = "virtual", name = "signal-C", quality = "normal"}, min = count}
+    end
+  end
   local section = behavior.get_section(1) or behavior.add_section()
-  section.filters = recipe and {
-    {value = {type = "recipe", name = recipe, quality = "normal"}, min = 1}
-  } or {}
+  section.filters = filters
+  entry.output, entry.output_goal, entry.output_count = recipe, goal, count
 end
 
 -- 可无损分组的旧配置自动升级；超出容量的机器保留原配置与面板。

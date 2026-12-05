@@ -58,7 +58,7 @@ function Planner.select(rows, stock, recipes, external_slots)
       -- 活动中的目标按「补到上限」算缺口。如果这行没找到可执行配方，继续尝试下一行。
       local shortage = row.high - (stock[row.item] or 0)
       local recipe = next_recipe(row.item, shortage, stock, recipes, {}, external)
-      if recipe then return recipe end
+      if recipe then return recipe, row end
     end
   end
 end
