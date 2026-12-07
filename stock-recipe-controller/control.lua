@@ -7,15 +7,11 @@ local green = defines.wire_connector_id.circuit_green
 local event = defines.events
 local recipe_cache = {}
 
--- 只考虑阵营已解锁、未隐藏、组装机 3 支持的配方。
--- 流体不在本插件的库存输入范围内，因此含流体原料的配方不参与补货。
+-- 库存按产物计数，配方的原料可以是流体。
 local function supported(recipe, categories)
   if not recipe.enabled or recipe.hidden then return false end
   for category in pairs(categories) do
     if recipe.has_category(category) then
-      for _, ingredient in ipairs(recipe.ingredients) do
-        if ingredient.type ~= "item" then return false end
-      end
       return true
     end
   end
@@ -26,8 +22,14 @@ end
 -- 平时复用索引，不必每次读取库存都遍历整个配方表。
 local function get_recipes(force)
   if recipe_cache[force.index] then return recipe_cache[force.index] end
-  local categories = prototypes.entity["assembling-machine-3"].crafting_categories
-  local result, by_recipe = {}, {}
+  local categories = {}
+  for _, machine in ipairs({"assembling-machine-3", "foundry"}) do
+    local prototype = prototypes.entity[machine]
+    if prototype then
+      for category in pairs(prototype.crafting_categories) do categories[category] = true end
+    end
+  end
+  local result, by_recipe, choices = {}, {}, {}
 
   for _, recipe in pairs(force.recipes) do
     if supported(recipe, categories) then
@@ -35,6 +37,8 @@ local function get_recipes(force)
         if product.type == "item" and product.amount and product.amount > 0
           and (product.probability or 1) == 1 then
           local item = product.name
+          choices[item] = choices[item] or {}
+          choices[item][recipe.name] = true
           local main = recipe.prototype.main_product
           -- 同一种物品优先用同名配方，其次用以它为主要产物的配方。
           -- 同级按配方名排序，避免遍历顺序改变选择结果。
@@ -57,7 +61,7 @@ local function get_recipes(force)
     end
   end
 
-  local catalog = {by_item = result, by_recipe = by_recipe}
+  local catalog = {by_item = result, by_recipe = by_recipe, choices = choices}
   recipe_cache[force.index] = catalog
   return catalog
 end
@@ -100,7 +104,11 @@ local function refresh(entry)
   if network then
     for _, row in ipairs(entry.rows) do
       local have = stock[row.item] or 0
-      local option = row.recipe and catalog.by_recipe[row.recipe] or catalog.by_item[row.item]
+      local option = catalog.by_item[row.item]
+      if row.recipe then
+        local choices = catalog.choices[row.item]
+        option = choices and choices[row.recipe] and catalog.by_recipe[row.recipe]
+      end
       if not option or row.low <= 0 or row.high < row.low or have >= row.high then
         row.active = false
       elseif have < row.low then
@@ -200,12 +208,26 @@ local function open_settings(player, entry)
     caption={"entity-name." .. name}, tags={controller=entry.entity.unit_number, revision=entry.revision}}
   local scroll = frame.add{type="scroll-pane", name="list_scroll"}
   scroll.style.maximal_height = math.max(120, math.min(600, player.display_resolution.height / player.display_scale - 180))
-  local grid = scroll.add{type="table", name="stock_rows", column_count=6}
-  for _, key in ipairs({"item","low","high","on-hand","state","order"}) do
+  local catalog = get_recipes(entry.entity.force)
+  local grid = scroll.add{type="table", name="stock_rows", column_count=7}
+  for _, key in ipairs({"item","output-recipe","low","high","on-hand","state","order"}) do
     grid.add{type="label", caption={"stock-recipe-controller." .. key}}
   end
   for i, row in ipairs(entry.rows) do
     grid.add{type="choose-elem-button", name="item_"..i, elem_type="item", item=row.item, tags={row=i, field="item"}}
+    local names, labels = {}, {{"stock-recipe-controller.auto-recipe"}}
+    for recipe_name in pairs(catalog.choices[row.item] or {}) do names[#names+1] = recipe_name end
+    if row.recipe and not (catalog.choices[row.item] or {})[row.recipe] then names[#names+1] = row.recipe end
+    table.sort(names)
+    local selected = 1
+    for n, recipe_name in ipairs(names) do
+      local proto = prototypes.recipe[recipe_name]
+      labels[n+1] = proto and proto.localised_name or recipe_name
+      if row.recipe == recipe_name then selected = n+1 end
+    end
+    local picker = grid.add{type="drop-down", name="recipe_"..i, items=labels, selected_index=selected,
+      tooltip={"stock-recipe-controller.recipe-help"}, tags={row=i, field="recipe", names=names}}
+    picker.enabled = #names > 0
     for _, key in ipairs({"low","high"}) do
       local field = grid.add{type="textfield", numeric=true, allow_negative=false, allow_decimal=false,
         text=tostring(row[key]), tags={row=i, field=key}}
@@ -249,8 +271,9 @@ script.on_event(event.on_gui_closed,function(e)
 end)
 script.on_event(event.on_gui_elem_changed,function(e)
   local entry,player,tags = context(e)
-  if not entry or tags.field ~= "item" then return end
+  if not entry then return end
   local chosen = e.element.elem_value
+  if tags.field ~= "item" then return end
   for i, other in ipairs(entry.rows) do
     if chosen and i ~= tags.row and other.item == chosen then
       player.print({"stock-recipe-controller.duplicate-item"})
@@ -261,6 +284,16 @@ script.on_event(event.on_gui_elem_changed,function(e)
   local row = entry.rows[tags.row]
   row.item,row.recipe,row.active = chosen,nil,false
   if entry.current == row then entry.current=nil end
+  entry.revision = entry.revision + 1
+  open_settings(player,entry)
+end)
+script.on_event(event.on_gui_selection_state_changed,function(e)
+  local entry,player,tags = context(e)
+  if not entry or tags.field ~= "recipe" then return end
+  local row = entry.rows[tags.row]
+  local chosen = tags.names[e.element.selected_index-1]
+  local choices = get_recipes(entry.entity.force).choices[row.item]
+  if not chosen or (choices and choices[chosen]) then row.recipe = chosen end
   entry.revision = entry.revision + 1
   open_settings(player,entry)
 end)
@@ -278,7 +311,9 @@ script.on_event(event.on_gui_click,function(e)
   local entry,player,tags = context(e)
   if not entry or not tags.action then return end
   local rows, i = entry.rows, tags.row
-  if tags.action == "add" then rows[#rows+1] = {low=100, high=200}
+  if tags.action == "add" then
+    local previous = rows[#rows]
+    rows[#rows+1] = {low=previous and previous.low or 100, high=previous and previous.high or 200}
   elseif tags.action == "remove" then
     if entry.current == rows[i] then entry.current=nil end
     table.remove(rows,i)
