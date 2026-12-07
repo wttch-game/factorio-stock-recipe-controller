@@ -29,10 +29,12 @@ local function get_recipes(force)
       for category in pairs(prototype.crafting_categories) do categories[category] = true end
     end
   end
+  local assembler_categories = prototypes.entity["assembling-machine-3"].crafting_categories
   local result, by_recipe, choices = {}, {}, {}
 
   for _, recipe in pairs(force.recipes) do
     if supported(recipe, categories) then
+      local assembler_bonus = supported(recipe, assembler_categories) and 3 or 0
       for _, product in ipairs(recipe.products) do
         if product.type == "item" and product.amount and product.amount > 0
           and (product.probability or 1) == 1 then
@@ -42,7 +44,7 @@ local function get_recipes(force)
           local main = recipe.prototype.main_product
           -- 同一种物品优先用同名配方，其次用以它为主要产物的配方。
           -- 同级按配方名排序，避免遍历顺序改变选择结果。
-          local rank = recipe.name == item and 2 or (main and main.name == item and 1 or 0)
+          local rank = assembler_bonus + (recipe.name == item and 2 or (main and main.name == item and 1 or 0))
           local option = {name = recipe.name, item = item, yield = product.amount,
             ingredients = recipe.ingredients, rank = rank}
           local previous = result[item]
@@ -68,13 +70,38 @@ end
 
 -- 按实体编号保存阈值、外供槽位和当前输出。同一台机器重复打开面板时复用状态，
 -- 不会把已经配置好的补货目标重置。
+local config_tag = "stock_recipe_controller_rows"
+local function copy_rows(rows)
+  local result = {}
+  for _, row in ipairs(rows) do
+    result[#result + 1] = {item=row.item, recipe=row.recipe, low=row.low, high=row.high}
+  end
+  return result
+end
+
+local function save_ghost(entry)
+  if entry.ghost then
+    local tags = entry.entity.tags or {}
+    tags[config_tag] = copy_rows(entry.rows)
+    entry.entity.tags = tags
+  end
+end
+
 local function register(entity)
-  if not entity or not entity.valid or entity.name ~= name then return end
+  if not entity or not entity.valid then return end
+  local ghost = entity.name == "entity-ghost" and entity.ghost_name == name
+  if not ghost and entity.name ~= name then return end
   local id = entity.unit_number
   local entry = storage.controllers[id]
   if entry then return entry end
   entry = {entity = entity, rows = {{low = 100, high = 200}}, revision = 1}
   storage.controllers[id] = entry
+  if ghost then
+    entry.ghost = true
+    local rows = (entity.tags or {})[config_tag]
+    if rows then entry.rows = copy_rows(rows) end
+    return entry
+  end
   local behavior = entity.get_or_create_control_behavior()
   -- 配置输出的目标是红线；库存快照只从绿线读取。下面仍按信号类型过滤输入。
   behavior.output_networks = {red = true, green = false}
@@ -185,11 +212,56 @@ end)
 script.on_event({
   event.on_built_entity, event.on_robot_built_entity, event.on_space_platform_built_entity,
   event.script_raised_built, event.script_raised_revive
-}, function(e) register(e.entity) end)
+}, function(e)
+  local entry = register(e.entity)
+  if entry and e.tags and e.tags[config_tag] then
+    entry.rows = copy_rows(e.tags[config_tag])
+    save_ghost(entry)
+  end
+end)
+
+local function apply_rows(entry, rows)
+  entry.rows = copy_rows(rows)
+  entry.current, entry.output, entry.output_goal, entry.output_count = nil, false, nil, nil
+  entry.revision = entry.revision + 1
+  if entry.ghost then save_ghost(entry) else refresh(entry) end
+end
+
+script.on_event(event.on_entity_settings_pasted, function(e)
+  local src, dst = register(e.source), register(e.destination)
+  if src and dst then apply_rows(dst, src.rows) end
+end)
+
+script.on_event(event.on_player_setup_blueprint, function(e)
+  local player = game.get_player(e.player_index)
+  local bp = e.record
+  if not bp then
+    for _, field in ipairs({"event_stack", "blueprint_to_setup", "cursor_stack"}) do
+      local stack
+      if field == "event_stack" then stack = e.stack else stack = player[field] end
+      if stack and stack.valid_for_read and stack.is_blueprint and stack.is_blueprint_setup() then
+        bp = stack
+        break
+      end
+    end
+  end
+  if not bp or not bp.valid or not bp.is_blueprint_setup() then return end
+  for index, entity in pairs(e.mapping.get()) do
+    local entry = register(entity)
+    if entry then bp.set_blueprint_entity_tag(index, config_tag, copy_rows(entry.rows)) end
+  end
+end)
+
+script.on_event(event.on_blueprint_settings_pasted, function(e)
+  local entry = register(e.entity)
+  if not entry then return end
+  local tags = entry.ghost and e.entity.tags or e.tags
+  if tags and tags[config_tag] then apply_rows(entry, tags[config_tag]) end
+end)
 
 local function update_counts(frame, entry)
   local grid = frame.list_scroll.stock_rows
-  local network = entry.entity.get_circuit_network(green)
+  local network = not entry.ghost and entry.entity.get_circuit_network(green)
   for i, row in ipairs(entry.rows) do
     local value = row.item and network and network.get_signal{type="item", name=row.item, quality="normal"} or 0
     local active = entry.output ~= nil and entry.current == row
@@ -215,19 +287,14 @@ local function open_settings(player, entry)
   end
   for i, row in ipairs(entry.rows) do
     grid.add{type="choose-elem-button", name="item_"..i, elem_type="item", item=row.item, tags={row=i, field="item"}}
-    local names, labels = {}, {{"stock-recipe-controller.auto-recipe"}}
-    for recipe_name in pairs(catalog.choices[row.item] or {}) do names[#names+1] = recipe_name end
-    if row.recipe and not (catalog.choices[row.item] or {})[row.recipe] then names[#names+1] = row.recipe end
-    table.sort(names)
-    local selected = 1
-    for n, recipe_name in ipairs(names) do
-      local proto = prototypes.recipe[recipe_name]
-      labels[n+1] = proto and proto.localised_name or recipe_name
-      if row.recipe == recipe_name then selected = n+1 end
-    end
-    local picker = grid.add{type="drop-down", name="recipe_"..i, items=labels, selected_index=selected,
-      tooltip={"stock-recipe-controller.recipe-help"}, tags={row=i, field="recipe", names=names}}
-    picker.enabled = #names > 0
+    local default = catalog.by_item[row.item]
+    local selected = row.recipe or (default and default.name)
+    local proto = selected and prototypes.recipe[selected]
+    local picker = grid.add{type="sprite-button", name="recipe_"..i, style="slot_button",
+      sprite=proto and ("recipe/" .. selected) or nil,
+      tooltip={"stock-recipe-controller.recipe-icon-help", proto and proto.localised_name or "-"},
+      tags={row=i, action="cycle-recipe"}}
+    picker.enabled = default ~= nil or row.recipe ~= nil
     for _, key in ipairs({"low","high"}) do
       local field = grid.add{type="textfield", numeric=true, allow_negative=false, allow_decimal=false,
         text=tostring(row[key]), tags={row=i, field=key}}
@@ -283,17 +350,8 @@ script.on_event(event.on_gui_elem_changed,function(e)
   end
   local row = entry.rows[tags.row]
   row.item,row.recipe,row.active = chosen,nil,false
+  save_ghost(entry)
   if entry.current == row then entry.current=nil end
-  entry.revision = entry.revision + 1
-  open_settings(player,entry)
-end)
-script.on_event(event.on_gui_selection_state_changed,function(e)
-  local entry,player,tags = context(e)
-  if not entry or tags.field ~= "recipe" then return end
-  local row = entry.rows[tags.row]
-  local chosen = tags.names[e.element.selected_index-1]
-  local choices = get_recipes(entry.entity.force).choices[row.item]
-  if not chosen or (choices and choices[chosen]) then row.recipe = chosen end
   entry.revision = entry.revision + 1
   open_settings(player,entry)
 end)
@@ -304,6 +362,7 @@ script.on_event(event.on_gui_text_changed,function(e)
   if value then
     local bounded = math.min(max_quantity, math.max(0, math.floor(value)))
     entry.rows[tags.row][tags.field] = bounded
+    save_ghost(entry)
     if bounded ~= value then e.element.text=tostring(bounded) end
   end
 end)
@@ -311,7 +370,31 @@ script.on_event(event.on_gui_click,function(e)
   local entry,player,tags = context(e)
   if not entry or not tags.action then return end
   local rows, i = entry.rows, tags.row
-  if tags.action == "add" then
+  if tags.action == "cycle-recipe" then
+    local row = rows[i]
+    local catalog = get_recipes(entry.entity.force)
+    local default = catalog.by_item[row.item]
+    if e.button == defines.mouse_button_type.right or not default then
+      row.recipe = nil
+    else
+      local names = {default.name}
+      for recipe_name in pairs(catalog.choices[row.item]) do
+        if recipe_name ~= default.name then names[#names+1] = recipe_name end
+      end
+      table.sort(names, function(a,b)
+        if a == b then return false end
+        if a == default.name then return true end
+        if b == default.name then return false end
+        return a < b
+      end)
+      local next_name = default.name
+      for n, name in ipairs(names) do
+        if name == (row.recipe or default.name) then next_name = names[n % #names + 1]; break end
+      end
+      row.recipe = nil
+      if next_name ~= default.name then row.recipe = next_name end
+    end
+  elseif tags.action == "add" then
     local previous = rows[#rows]
     rows[#rows+1] = {low=previous and previous.low or 100, high=previous and previous.high or 200}
   elseif tags.action == "remove" then
@@ -322,12 +405,14 @@ script.on_event(event.on_gui_click,function(e)
     if not rows[j] then return end
     rows[i],rows[j] = rows[j],rows[i]
   end
+  save_ghost(entry)
   entry.revision = entry.revision + 1
   open_settings(player,entry)
 end)
 script.on_nth_tick(20,function()
   for id,entry in pairs(storage.controllers) do
-    if entry.entity.valid then refresh(entry) else storage.controllers[id]=nil end
+    if not entry.entity.valid then storage.controllers[id]=nil
+    elseif not entry.ghost then refresh(entry) end
   end
   for _,player in pairs(game.connected_players) do
     local frame=player.gui.screen[panel]
